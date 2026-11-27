@@ -9,9 +9,10 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 env:
+  AWS_REGION: us-east-2
+  ECR_REPOSITORY: repo/trabalho
   CONTAINER_NAME: devops-python-api
   APP_PORT: "8000"
 
@@ -124,11 +125,11 @@ jobs:
             2>/dev/null || true
 
   # ==========================================
-  # JOB 3 - PUBLICAR IMAGEM NO GHCR
+  # JOB 3 - PUBLICAR IMAGEM NO ECR
   # ==========================================
 
-  publish-ghcr:
-    name: Publicar imagem no GHCR
+  publish-ecr:
+    name: Publicar imagem no Amazon ECR
     needs: container-smoke-test
 
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -138,25 +139,31 @@ jobs:
 
     outputs:
       image: ${{ steps.build-image.outputs.image }}
+      registry: ${{ steps.login-ecr.outputs.registry }}
 
     steps:
       - name: Obter o codigo
         uses: actions/checkout@v6
 
-      - name: Login no GitHub Container Registry
-        uses: docker/login-action@v3
+      - name: Configurar credenciais AWS
+        uses: aws-actions/configure-aws-credentials@v6
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login no Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
 
       - name: Build e Push da imagem
         id: build-image
         env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
-          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          IMAGE="ghcr.io/$OWNER/devops-python-api:$IMAGE_TAG"
+          IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
 
           docker build -t "$IMAGE" .
           docker push "$IMAGE"
@@ -170,7 +177,7 @@ jobs:
 
   deploy-ec2:
     name: Deploy na EC2
-    needs: publish-ghcr
+    needs: publish-ecr
 
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
 
@@ -178,45 +185,51 @@ jobs:
     environment: DES
 
     steps:
+      - name: Configurar credenciais AWS
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
       - name: Preparar acesso SSH
         env:
-          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
+          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
-          EC2_HOST: ${{ vars.EC2_HOST || secrets.EC2_HOST }}
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
 
-          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/ec2_key
-          chmod 600 ~/.ssh/ec2_key
+          printf '%s\n' "$SSH_PRIVATE_KEY" \
+            > ~/.ssh/ec2_key
 
-          if [ -n "$SSH_KNOWN_HOSTS" ]; then
-            printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          else
-            ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          fi
+          printf '%s\n' "$SSH_KNOWN_HOSTS" \
+            > ~/.ssh/known_hosts
+
+          chmod 600 ~/.ssh/ec2_key
           chmod 600 ~/.ssh/known_hosts
 
-      - name: Autenticar Docker da EC2 no GHCR
+      - name: Autenticar Docker da EC2 no ECR
         env:
-          EC2_HOST: ${{ vars.EC2_HOST || secrets.EC2_HOST }}
-          EC2_USER: ${{ vars.EC2_USER || secrets.EC2_USER || 'ubuntu' }}
-          GHCR_USER: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EC2_HOST: ${{ vars.EC2_HOST }}
+          EC2_USER: ${{ vars.EC2_USER }}
+          REGISTRY: ${{ needs.publish-ecr.outputs.registry }}
         run: |
           set -euo pipefail
 
-          printf '%s' "$GHCR_TOKEN" |
+          aws ecr get-login-password \
+            --region "$AWS_REGION" |
           ssh -i ~/.ssh/ec2_key \
             -o BatchMode=yes \
             "$EC2_USER@$EC2_HOST" \
-            "docker login ghcr.io --username '$GHCR_USER' --password-stdin"
+            "docker login --username AWS --password-stdin '$REGISTRY'"
 
       - name: Atualizar container na EC2
         env:
-          EC2_HOST: ${{ vars.EC2_HOST || secrets.EC2_HOST }}
-          EC2_USER: ${{ vars.EC2_USER || secrets.EC2_USER || 'ubuntu' }}
-          IMAGE_URI: ${{ needs.publish-ghcr.outputs.image }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ vars.EC2_USER }}
+          IMAGE_URI: ${{ needs.publish-ecr.outputs.image }}
         run: |
           set -euo pipefail
 
@@ -263,4 +276,4 @@ jobs:
       - name: Confirmar deploy
         run: |
           echo "Deploy concluido na Amazon EC2"
-          echo "Imagem: ${{ needs.publish-ghcr.outputs.image }}"
+          echo "Imagem: ${{ needs.publish-ecr.outputs.image }}"
